@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>股票K线预测</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #1a1a2e; color: #eee; min-height: 100vh; }
+.header { background: #16213e; padding: 16px 24px; display: flex; align-items: center; justify-content: center; gap: 12px; border-bottom: 1px solid #0f3460; }
+.header h1 { font-size: 20px; color: #e94560; }
+.control { padding: 16px 24px; display: flex; gap: 12px; flex-wrap: wrap; align-items: center; justify-content: center; background: #16213e; border-bottom: 1px solid #0f3460; }
+.control label { font-size: 14px; color: #aaa; }
+.control input { padding: 8px 12px; border: 1px solid #0f3460; border-radius: 4px; background: #1a1a2e; color: #eee; font-size: 14px; width: 140px; }
+.control input:focus { outline: none; border-color: #e94560; }
+.control button { padding: 8px 20px; background: #e94560; color: #fff; border: none; border-radius: 4px; cursor: pointer; font-size: 14px; font-weight: 600; }
+.control button:hover { background: #c73650; }
+.control button:disabled { background: #555; cursor: not-allowed; }
+.stats { padding: 8px 24px; display: flex; gap: 20px; flex-wrap: wrap; font-size: 13px; color: #aaa; background: #16213e; justify-content: center; text-align: center; }
+.stats span { color: #e94560; font-weight: 600; }
+#chart { width: 100%; height: 600px; }
+.error { padding: 12px 24px; color: #e94560; font-size: 14px; }
+.loading { padding: 40px; text-align: center; color: #aaa; font-size: 16px; }
+.tip { padding: 12px 24px 8px; font-size: 18px; color: #555; text-align: center; }
+.indicators { padding: 8px 24px; display: flex; gap: 15px; justify-content: center; background: #16213e; border-bottom: 1px solid #0f3460; }
+.indicator-btn { padding: 6px 16px; font-size: 13px; color: #aaa; background: transparent; border: 1px solid #333; border-radius: 4px; cursor: pointer; transition: all 0.2s; }
+.indicator-btn:hover { border-color: #e94560; color: #e94560; }
+.indicator-btn.active { background: #e94560; border-color: #e94560; color: #fff; }
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>股票K线预测</h1>
+</div>
+
+<div class="control">
+  <label>股票代码</label>
+  <input id="symbol" type="text" placeholder="如 000001" value="000001">
+  <label>起始日 (可选)</label>
+  <input id="predict_from" type="text" placeholder="如 20260530" maxlength="8">
+  <button id="predictBtn" onclick="doPredict()">开始预测</button>
+</div>
+
+<div id="statsArea" class="stats" style="display:none"></div>
+<div id="indicatorsArea" class="indicators" style="display:none"></div>
+<div id="errorArea" class="error" style="display:none"></div>
+<div id="loadingArea" class="loading" style="display:none">预测中...</div>
+
+<div class="tip">提示：红色K线=涨，绿色K线=跌 | 虚线左侧=历史，右侧=预测 | 预测仅供参考 | 点击下面按钮可显示/隐藏指标</div>
+
+<div id="chart"></div>
+
+<script>
+var chart = echarts.init(document.getElementById('chart'), null, { renderer: 'canvas' });
+var currentData = null;  // 保存当前数据用于指标计算
+var showMA = false;
+var showMA60 = false;
+var showMA120 = false;
+var showMA210 = false;
+var showBOLL = false;
+
+// 计算均线
+function calcMA(data, period) {
+  var closes = data.map(function(d) { return d[3]; });  // close
+  var ma = [];
+  for (var i = 0; i < closes.length; i++) {
+    if (i < period - 1) {
+      ma.push(null);
+    } else {
+      var sum = 0;
+      for (var j = 0; j < period; j++) sum += closes[i - j];
+      ma.push(sum / period);
+    }
+  }
+  return ma;
+}
+
+// 计算均线（数据不足时动态调整周期）
+function calcMAFlexible(data, period) {
+  var closes = data.map(function(d) { return d[3]; });
+  var ma = [];
+  for (var i = 0; i < closes.length; i++) {
+    var actualPeriod = Math.min(period, i + 1);
+    var sum = 0;
+    for (var j = 0; j < actualPeriod; j++) sum += closes[i - j];
+    ma.push(sum / actualPeriod);
+  }
+  return ma;
+}
+
+// 计算布林线
+function calcBOLL(data, period, mult) {
+  var closes = data.map(function(d) { return d[3]; });
+  var upper = [], middle = [], lower = [];
+  for (var i = 0; i < closes.length; i++) {
+    if (i < period - 1) {
+      upper.push(null); middle.push(null); lower.push(null);
+    } else {
+      var sum = 0;
+      for (var j = 0; j < period; j++) sum += closes[i - j];
+      var ma = sum / period;
+      var variance = 0;
+      for (var j = 0; j < period; j++) variance += Math.pow(closes[i - j] - ma, 2);
+      variance /= period;
+      var std = Math.sqrt(variance);
+      middle.push(ma);
+      upper.push(ma + mult * std);
+      lower.push(ma - mult * std);
+    }
+  }
+  return { upper: upper, middle: middle, lower: lower };
+}
+
+
+// 渲染图表（含指标）
+function renderChart(data) {
+  var allDates = data.allDates;
+  var allOhlc = data.allOhlc;
+  var allVol = data.allVol;
+  var markLineX = data.markLineX;
+
+  var series = [
+    {
+      name: 'K线', id: 'candlestick', type: 'candlestick', xAxisIndex: 0, yAxisIndex: 0,
+      data: allOhlc.map(function(d) { return [d[1], d[2], d[3], d[4]]; }),
+      itemStyle: {
+        color: '#e15241', color0: '#41a85f',
+        borderColor: '#e15241', borderColor0: '#41a85f'
+      },
+      markLine: {
+        silent: true,
+        symbol: 'none',
+        lineStyle: { color: '#e94560', type: 'dashed', width: 2 },
+        data: [{ xAxis: markLineX, label: { formatter: '历史 | 预测', color: '#e94560', fontSize: 12, position: 'inside', offset: [0, -35] } }]
+      }
+    },
+    {
+      name: '成交量', id: 'volume', type: 'bar', xAxisIndex: 1, yAxisIndex: 1,
+      data: allVol.map(function(d) { return d[1]; }),
+      itemStyle: {
+        color: function(params) {
+          var idx = params.dataIndex;
+          return idx < allVol.length && allVol[idx][2] > 0 ? '#e15241' : '#41a85f';
+        }
+      }
+    }
+  ];
+
+  // 均线 MA5/MA10/MA20 (始终存在，用 show 属性控制显示)
+  var ohlcData = allOhlc.map(function(d) { return [d[1], d[2], d[3], d[4]]; });
+  series.push({
+    name: 'MA5', id: 'ma5', type: 'line', xAxisIndex: 0, yAxisIndex: 0,
+    data: calcMA(ohlcData, 5), smooth: true,
+    lineStyle: { color: '#ffffff', width: 1.5 },
+    symbol: 'none', showSymbol: false
+  });
+  series.push({
+    name: 'MA10', id: 'ma10', type: 'line', xAxisIndex: 0, yAxisIndex: 0,
+    data: calcMA(ohlcData, 10), smooth: true,
+    lineStyle: { color: '#ffd700', width: 1.5 },
+    symbol: 'none', showSymbol: false
+  });
+  series.push({
+    name: 'MA20', id: 'ma20', type: 'line', xAxisIndex: 0, yAxisIndex: 0,
+    data: calcMA(ohlcData, 20), smooth: true,
+    lineStyle: { color: '#9b59b6', width: 1.5 },
+    symbol: 'none', showSymbol: false
+  });
+  series.push({
+    name: 'MA60', id: 'ma60', type: 'line', xAxisIndex: 0, yAxisIndex: 0,
+    data: calcMA(ohlcData, 60), smooth: true,
+    lineStyle: { color: '#41a85f', width: 1.5 },
+    symbol: 'none', showSymbol: false
+  });
+  series.push({
+    name: 'MA120', id: 'ma120', type: 'line', xAxisIndex: 0, yAxisIndex: 0,
+    data: calcMAFlexible(ohlcData, 120), smooth: true,
+    lineStyle: { color: '#e15241', width: 1.5 },
+    symbol: 'none', showSymbol: false
+  });
+  series.push({
+    name: 'MA210', id: 'ma210', type: 'line', xAxisIndex: 0, yAxisIndex: 0,
+    data: calcMAFlexible(ohlcData, 210), smooth: true,
+    lineStyle: { color: '#00bfff', width: 1.5 },
+    symbol: 'none', showSymbol: false
+  });
+
+  // 布林线 BOLL(20, 2) (始终存在，用 show 属性控制显示)
+  var ohlcData = allOhlc.map(function(d) { return [d[1], d[2], d[3], d[4]]; });
+  var boll = calcBOLL(ohlcData, 20, 2);
+  series.push({
+    name: 'BOLL上轨', id: 'boll-upper', type: 'line', xAxisIndex: 0, yAxisIndex: 0,
+    data: boll.upper, smooth: true,
+    lineStyle: { color: '#ff69b4', width: 1, type: 'dashed' },
+    symbol: 'none', showSymbol: false
+  });
+  series.push({
+    name: 'BOLL中轨', id: 'boll-middle', type: 'line', xAxisIndex: 0, yAxisIndex: 0,
+    data: boll.middle, smooth: true,
+    lineStyle: { color: '#32cd32', width: 1.5 },
+    symbol: 'none', showSymbol: false
+  });
+  series.push({
+    name: 'BOLL下轨', id: 'boll-lower', type: 'line', xAxisIndex: 0, yAxisIndex: 0,
+    data: boll.lower, smooth: true,
+    lineStyle: { color: '#ff69b4', width: 1, type: 'dashed' },
+    symbol: 'none', showSymbol: false
+  });
+
+  chart.setOption({
+    notMerge: true,
+    backgroundColor: '#1a1a2e',
+    legend: {
+        data: ['K线', '成交量', 'MA5', 'MA10', 'MA20', 'MA60', 'MA120', 'MA210', 'BOLL上轨', 'BOLL中轨', 'BOLL下轨'],
+        textStyle: { color: '#aaa', fontSize: 12 },
+        top: 0,
+        left: 'center'
+    },
+    tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
+    grid: [
+      { left: '8%', right: '3%', top: 10, height: '60%' },
+      { left: '8%', right: '3%', top: '75%', height: '20%' }
+    ],
+    xAxis: [
+      { type: 'category', data: allDates, gridIndex: 0, axisLabel: { color: '#888', rotate: 45, fontSize: 10 }, axisLine: { lineStyle: { color: '#333' } } },
+      { type: 'category', data: allDates, gridIndex: 1, axisLabel: { show: false }, axisLine: { lineStyle: { color: '#333' } } }
+    ],
+    yAxis: [
+      { scale: true, gridIndex: 0, axisLabel: { color: '#888' }, splitLine: { lineStyle: { color: '#222' } } },
+      { scale: true, gridIndex: 1, axisLabel: { color: '#888', fontSize: 10 }, splitLine: { lineStyle: { color: '#222' } } }
+    ],
+    series: series
+  });
+
+  chart.resize();
+}
+
+function doPredict() {
+  var symbol = document.getElementById('symbol').value.trim();
+  var predict_from = document.getElementById('predict_from').value.trim();
+  
+  if (!symbol) { alert('请输入股票代码'); return; }
+  
+  var btn = document.getElementById('predictBtn');
+  btn.disabled = true;
+  btn.textContent = '预测中...';
+  document.getElementById('loadingArea').style.display = 'block';
+  document.getElementById('errorArea').style.display = 'none';
+  document.getElementById('statsArea').style.display = 'none';
+  document.getElementById('indicatorsArea').style.display = 'none';
+  
+  fetch('/api/predict', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({symbol: symbol, predict_from: predict_from})
+  })
+  .then(r => r.json())
+  .then(data => {
+    btn.disabled = false;
+    btn.textContent = '开始预测';
+    document.getElementById('loadingArea').style.display = 'none';
+    
+    if (!data.success) {
+      document.getElementById('errorArea').style.display = 'block';
+      document.getElementById('errorArea').textContent = 'Error: ' + data.error;
+      return;
+    }
+    
+    // Stats
+    var s = data.stats;
+    var statsHtml = '历史' + s.hist_len + '根 | 预测<span>' + s.pred_len + '</span>根 | ';
+    statsHtml += '形态相关度 <span>' + s.avg_corr + '</span> | ';
+    statsHtml += '当前价 <span>' + s.last_close + '</span> → 预测收盘 <span>' + s.pred_last_close + '</span> ';
+    statsHtml += '(<span style="color:' + (s.change_pct >= 0 ? '#e15241' : '#41a85f') + '">' + (s.change_pct >= 0 ? '+' : '') + s.change_pct + '%</span>)';
+    if (s.warnings && s.warnings.length > 0) {
+      statsHtml += ' | <span style="color:#ff9800">' + s.warnings.join(', ') + '</span>';
+    }
+    document.getElementById('statsArea').innerHTML = statsHtml;
+    document.getElementById('statsArea').style.display = 'block';
+    
+    // Merge historical + prediction with split line
+    var histDates = data.historical.ohlc.map(function(d) { return d[0]; });
+    var predDates = data.prediction.ohlc.map(function(d) { return d[0]; });
+    var allDates = histDates.concat(predDates);
+    
+    var histOhlc = data.historical.ohlc;
+    var predOhlc = data.prediction.ohlc;
+    var allOhlc = histOhlc.concat(predOhlc);
+    var histVol = data.historical.volume;
+    var predVol = data.prediction.volume;
+    var allVol = histVol.concat(predVol);
+    
+    var markLineX = histDates.length > 0 ? histDates.length - 1 : 0;
+    
+    // 保存数据并显示指标控制栏
+    currentData = { allDates: allDates, allOhlc: allOhlc, allVol: allVol, markLineX: markLineX };
+    document.getElementById('indicatorsArea').style.display = 'flex';
+    renderChart(currentData);
+  })
+  .catch(err => {
+    btn.disabled = false;
+    btn.textContent = '开始预测';
+    document.getElementById('loadingArea').style.display = 'none';
+    document.getElementById('errorArea').style.display = 'block';
+    document.getElementById('errorArea').textContent = 'Network Error: ' + err;
+  });
+}// Enter key trigger
+document.getElementById('symbol').addEventListener('keydown', function(e) {
+  if (e.key === 'Enter') doPredict();
+});
+document.getElementById('predict_from').addEventListener('keydown', function(e) {
+  if (e.key === 'Enter') doPredict();
+});
+
+// Initial resize
+window.addEventListener('resize', function() { chart.resize(); });
+
+// Show empty chart on load
+chart.setOption({
+  backgroundColor: '#1a1a2e'
+});
+</script>
+</body>
+</html>
